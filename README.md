@@ -81,6 +81,10 @@ await window.zhihu2obsidian.download()
 await window.zhihu2obsidian.preview()
 ```
 
+## Authorship
+
+This project was primarily written with OpenAI Codex.
+
 ## License
 
 MIT

@@ -1,9 +1,11 @@
 // ==UserScript==
 // @name         Zhihu to Obsidian Markdown
 // @namespace    https://codex.local/skills/zhihu2obsidian
-// @version      0.1.0
-// @description  Save the current Zhihu answer as clean Obsidian Markdown.
-// @match        https://www.zhihu.com/question/*/answer/*
+// @version      0.2.0
+// @description  Save the current Zhihu answer or article as clean Obsidian Markdown.
+// @match        https://www.zhihu.com/question/*
+// @match        https://zhihu.com/question/*
+// @match        https://zhuanlan.zhihu.com/p/*
 // @run-at       document-idle
 // @grant        none
 // ==/UserScript==
@@ -33,6 +35,7 @@
       "[itemprop='text']",
       ".RichText",
       ".RichContent-inner",
+      ".RichContent",
     ],
     authorLink: [
       ".AuthorInfo-name a[href]",
@@ -43,6 +46,22 @@
     authorMeta:
       ".ContentItem-meta meta[itemprop='name'], [itemprop='author'] meta[itemprop='name']",
     authorName: ".AuthorInfo-name, .UserLink-name",
+    article: ["article.Post-Main", "article.Post-NormalMain", "article", ".Post-Main"],
+    articleRichText: [
+      ".Post-RichText",
+      ".Post-RichTextContainer .RichText",
+      ".Post-RichTextContainer",
+      ".RichText[itemprop='articleBody']",
+    ],
+    articleTitle: [".Post-Title", "h1.Post-Title", "h1"],
+    articleAuthorLink: [
+      ".Post-Author .AuthorInfo-name a[href]",
+      ".Post-Author .UserLink-link[href*='/people/']",
+      ".AuthorInfo-name a[href]",
+      "a.UserLink-link[href*='/people/']",
+      "a[href*='/people/']",
+    ],
+    articleColumnLink: ["a[href*='/column/']", "a[href*='/columns/']"],
   };
 
   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -119,11 +138,48 @@
     return (slug || "zhihu-answer").slice(0, limit).trim() || "zhihu-answer";
   }
 
+  function parseRoute(href = location.href) {
+    let url;
+    try {
+      url = new URL(href, location.href);
+    } catch (_) {
+      return { kind: "unknown", questionId: "", answerId: "", articleId: "" };
+    }
+
+    const questionMatch = url.pathname.match(/^\/question\/(\d+)(?:\/answer\/(\d+))?/);
+    if (questionMatch) {
+      return {
+        kind: questionMatch[2] ? "answer" : "question",
+        questionId: questionMatch[1] || "",
+        answerId: questionMatch[2] || "",
+        articleId: "",
+      };
+    }
+
+    const articleMatch =
+      url.hostname === "zhuanlan.zhihu.com" && url.pathname.match(/^\/p\/(\d+)/);
+    if (articleMatch) {
+      return { kind: "article", questionId: "", answerId: "", articleId: articleMatch[1] };
+    }
+
+    return { kind: "unknown", questionId: "", answerId: "", articleId: "" };
+  }
+
   function parseIds(href = location.href) {
-    return {
-      questionId: (href.match(/\/question\/(\d+)/) || [])[1] || "",
-      answerId: (href.match(/\/answer\/(\d+)/) || [])[1] || "",
-    };
+    const route = parseRoute(href);
+    return { questionId: route.questionId, answerId: route.answerId };
+  }
+
+  function firstMatch(root, selectors) {
+    for (const selector of selectors) {
+      const node = root?.querySelector(selector);
+      if (node) return node;
+    }
+    return null;
+  }
+
+  function textFrom(root, selectors) {
+    return clean(firstMatch(root, selectors)?.textContent);
   }
 
   function parseDataZa(answer) {
@@ -165,12 +221,31 @@
     return Math.round(base * multiplier);
   }
 
+  function answerIdFromCard(card) {
+    const name = card?.getAttribute("name") || "";
+    if (/^\d+$/.test(name)) return name;
+
+    const values = [
+      ...Array.from(card?.querySelectorAll("[data-zop]") || []).map((el) => el.getAttribute("data-zop") || ""),
+      ...Array.from(card?.querySelectorAll("a[href*='/answer/']") || []).map((el) => el.getAttribute("href") || ""),
+      card?.getAttribute("data-za-extra-module") || "",
+    ];
+    const patterns = [/\/answer\/(\d+)/, /answer[-_:](\d+)/i];
+    for (const value of values) {
+      for (const pattern of patterns) {
+        const match = String(value).match(pattern);
+        if (match) return match[1];
+      }
+    }
+    return "";
+  }
+
   function selectAnswer(doc, ids) {
     const answerItems = Array.from(doc.querySelectorAll(SELECTORS.answer));
     if (!answerItems.length) throw new Error("No Zhihu answer container found on this page.");
 
     if (ids.answerId) {
-      const exact = answerItems.find((el) => (el.getAttribute("name") || "") === ids.answerId);
+      const exact = answerItems.find((el) => answerIdFromCard(el) === ids.answerId);
       if (exact) return exact;
 
       const embedded = answerItems.find((el) => {
@@ -186,12 +261,26 @@
     return doc.querySelector(SELECTORS.preferredAnswer) || answerItems[0];
   }
 
+  function selectArticle(doc) {
+    const article = firstMatch(doc, SELECTORS.article);
+    if (!article) throw new Error("No Zhihu article container found on this page.");
+    return article;
+  }
+
   function findRichText(answer) {
     for (const selector of SELECTORS.richText) {
       const node = answer.querySelector(selector);
       if (node) return node;
     }
     throw new Error("No Zhihu answer RichText container found.");
+  }
+
+  function findArticleRichText(article) {
+    for (const selector of SELECTORS.articleRichText) {
+      const node = article.querySelector(selector);
+      if (node) return node;
+    }
+    throw new Error("No Zhihu article RichText container found.");
   }
 
   function questionTitleFromPage() {
@@ -221,6 +310,34 @@
     };
   }
 
+  function articleTitleFromPage(article) {
+    const title = textFrom(article, SELECTORS.articleTitle);
+    if (title) return title;
+
+    const ogTitle = clean(document.querySelector("meta[property='og:title']")?.getAttribute("content"));
+    if (ogTitle) return ogTitle.replace(/\s*-\s*知乎\s*$/, "");
+
+    return clean(document.title).replace(/\s*-\s*知乎\s*$/, "") || "知乎专栏文章";
+  }
+
+  function authorFromArticle(article) {
+    const link = firstMatch(article, SELECTORS.articleAuthorLink);
+    const name = clean(link?.textContent) || textFrom(article, [".AuthorInfo-name", ".UserLink-name"]);
+    return {
+      name,
+      url: normalizeUrl(link?.getAttribute("href") || ""),
+      headline: clean(article.querySelector(".AuthorInfo-badgeText, .AuthorInfo-detail")?.textContent),
+    };
+  }
+
+  function columnFromArticle(article) {
+    const link = firstMatch(article, [".Post-Header a[href*='/column/']", ...SELECTORS.articleColumnLink]);
+    return {
+      name: clean(link?.textContent).replace(/^收录于\s*[·•]\s*/, ""),
+      url: normalizeUrl(link?.getAttribute("href") || ""),
+    };
+  }
+
   function metricsFromAnswer(answer, dataZa) {
     const voteFromZa = deepFindMetric(dataZa, ["upvote_num", "upvoteCount", "voteup_count"]);
     const commentFromZa = deepFindMetric(dataZa, ["comment_num", "commentCount", "comment_count"]);
@@ -234,11 +351,59 @@
     };
   }
 
+  function metricsFromArticle(article) {
+    const voteButton = firstMatch(article, [".VoteButton--up", ".VoteButton"]);
+    const voteText = clean(`${voteButton?.textContent || ""} ${voteButton?.getAttribute("aria-label") || ""}`);
+    const voteMatch =
+      voteText.match(/赞同\s*([\d.,]+)\s*(万|亿)?/) ||
+      voteText.match(/([\d.,]+)\s*(万|亿)?\s*(?:人)?赞同/);
+    const commentButton = Array.from(article.querySelectorAll("button")).find((button) => {
+      const text = `${button.textContent || ""} ${button.getAttribute("aria-label") || ""}`;
+      return /评论/.test(text);
+    });
+    const commentText = clean(`${commentButton?.textContent || ""} ${commentButton?.getAttribute("aria-label") || ""}`);
+    const commentMatch = commentText.match(/([\d.,]+)\s*(万|亿)?\s*条?评论/);
+    return {
+      voteupCount: parseCount(voteMatch ? `${voteMatch[1]}${voteMatch[2] || ""}` : ""),
+      commentCount: parseCount(commentMatch ? `${commentMatch[1]}${commentMatch[2] || ""}` : ""),
+    };
+  }
+
   function timesFromAnswer(answer) {
     const text = clean(answer.textContent || "");
     const edited = text.match(/编辑于\s*\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?/)?.[0] || "";
     const published = text.match(/发布于\s*\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?/)?.[0] || "";
     return { editedText: edited, publishedText: published };
+  }
+
+  function timesFromArticle(article) {
+    const text = clean(article?.textContent || "");
+    const edited = text.match(/编辑于\s*\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?/)?.[0] || "";
+    const published = text.match(/发布于\s*\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?/)?.[0] || "";
+    return { editedText: edited, publishedText: published };
+  }
+
+  async function expandContent(container) {
+    const scope = container?.closest("article, .AnswerItem, .ContentItem") || container;
+    if (!scope) return 0;
+
+    const buttons = Array.from(
+      scope.querySelectorAll(
+        ".ContentItem-expandButton, .QuestionRichText-more, button"
+      )
+    );
+    let clicked = 0;
+    for (const button of buttons) {
+      const label = clean(button.textContent || "");
+      if (!label || !/阅读全文|展开全文|显示全部|展开回答/.test(label)) continue;
+      if (/收起|评论|回复/.test(label)) continue;
+      try {
+        button.click();
+        clicked += 1;
+      } catch (_) {}
+    }
+    if (clicked) await delay(650);
+    return clicked;
   }
 
   function mathTex(el) {
@@ -352,6 +517,11 @@
       if (raw.includes("$$\n")) return `${normalizeBlocks(raw)}\n`;
       const body = compactInline(raw);
       return body ? `${body}\n\n` : "";
+    }
+
+    if (/^h[1-6]$/.test(tag)) {
+      const body = convertInlineChildren(node);
+      return body ? `${"#".repeat(Number(tag.slice(1)))} ${body}\n\n` : "";
     }
 
     if (tag === "br") return "\n";
@@ -470,6 +640,7 @@
       source: location.href,
       canonical: canonicalUrl,
       site: "知乎",
+      content_type: "answer",
       question,
       question_id: questionId,
       answer_id: answerId,
@@ -489,6 +660,7 @@
     const markdown = `${buildFrontmatter(frontmatter)}\n\n${header}${body}`;
     const images = collectImages(rich);
     const report = {
+      content_type: "answer",
       answer_id: answerId,
       author: author.name,
       text_length: compactInline(body).length,
@@ -515,14 +687,122 @@
     };
   }
 
+  function canonicalUrlForRoute(route) {
+    if (route.kind === "article" && route.articleId) {
+      return `https://zhuanlan.zhihu.com/p/${route.articleId}`;
+    }
+    if (route.questionId && route.answerId) {
+      return `https://www.zhihu.com/question/${route.questionId}/answer/${route.answerId}`;
+    }
+    return location.href.split(/[?#]/)[0];
+  }
+
+  function buildArticleMarkdown({ route, article, rich }) {
+    const title = articleTitleFromPage(article);
+    const author = authorFromArticle(article);
+    const column = columnFromArticle(article);
+    const metrics = metricsFromArticle(article);
+    const times = timesFromArticle(article);
+    const canonicalUrl = canonicalUrlForRoute(route);
+    const body = normalizeBlocks(convertNode(rich));
+    const frontmatter = {
+      title,
+      source: location.href,
+      canonical: canonicalUrl,
+      site: "知乎",
+      content_type: "article",
+      article_id: route.articleId,
+      question: "",
+      question_id: "",
+      answer_id: "",
+      author: author.name,
+      author_url: author.url,
+      column: column.name,
+      column_url: column.url,
+      captured: new Date().toISOString(),
+      published: times.publishedText,
+      edited: times.editedText,
+      voteup_count: metrics.voteupCount,
+      comment_count: metrics.commentCount,
+      tags: ["zhihu", "clippings", "article"],
+    };
+
+    let header = `# ${title}\n\n`;
+    if (author.name) header += `> 作者：${author.name}\n\n`;
+    if (column.name) {
+      header += column.url
+        ? `> 专栏：[${escapeLinkText(column.name)}](${column.url})\n\n`
+        : `> 专栏：${column.name}\n\n`;
+    }
+    const markdown = `${buildFrontmatter(frontmatter)}\n\n${header}${body}`;
+    const images = collectImages(rich);
+    const report = {
+      content_type: "article",
+      article_id: route.articleId,
+      answer_id: "",
+      author: author.name,
+      column: column.name,
+      text_length: compactInline(body).length,
+      image_count: (markdown.match(/!\[/g) || []).length,
+      image_node_count: images.length,
+      lazy_image_placeholders: images.filter((image) => image.placeholder).length,
+      noise_markers_found: NOISE_MARKERS.filter((marker) => markdown.includes(marker)),
+      canonical: canonicalUrl,
+      warnings: [],
+    };
+
+    if (report.text_length < 500) report.warnings.push("Extracted article text is short; the article may be partially loaded or login-gated.");
+    if (report.lazy_image_placeholders > 0) report.warnings.push("Some images still look like lazy placeholders; scroll the article and run again.");
+    if (report.noise_markers_found.length) report.warnings.push(`Noise markers found: ${report.noise_markers_found.join(", ")}`);
+
+    return {
+      markdown,
+      filename: `${slugify(author.name ? `${title} - ${author.name}` : title)}.md`,
+      report,
+      metadata: frontmatter,
+    };
+  }
+
+  async function waitFor(getter, timeout = 4000) {
+    const end = Date.now() + timeout;
+    while (Date.now() < end) {
+      const value = getter();
+      if (value) return value;
+      await delay(150);
+    }
+    return getter();
+  }
+
   async function extract(options = {}) {
-    const ids = parseIds(location.href);
-    if (!ids.answerId) throw new Error("Current URL does not contain /answer/<id>.");
-    const answer = selectAnswer(document, ids);
-    if (options.loadImages !== false) await warmLazyImages(answer);
-    const rich = findRichText(answer);
-    const dataZa = parseDataZa(answer);
-    return buildMarkdown({ ids, answer, rich, dataZa });
+    const route = parseRoute(location.href);
+
+    if (route.kind === "article") {
+      const article = await waitFor(() => firstMatch(document, SELECTORS.article));
+      if (!article) throw new Error("No Zhihu article container found on this page.");
+      await expandContent(article);
+      const rich = findArticleRichText(article);
+      if (options.loadImages !== false) await warmLazyImages(rich);
+      return buildArticleMarkdown({ route, article, rich });
+    }
+
+    if (route.kind !== "answer") {
+      throw new Error("Open a Zhihu answer (/question/<id>/answer/<id>) or article (/p/<id>) page.");
+    }
+
+    const ids = { questionId: route.questionId, answerId: route.answerId };
+    const answer = await waitFor(() => {
+      try {
+        return selectAnswer(document, ids);
+      } catch (_) {
+        return null;
+      }
+    });
+    const resolvedAnswer = answer || selectAnswer(document, ids);
+    await expandContent(resolvedAnswer);
+    const rich = findRichText(resolvedAnswer);
+    if (options.loadImages !== false) await warmLazyImages(rich);
+    const dataZa = parseDataZa(resolvedAnswer);
+    return buildMarkdown({ ids, answer: resolvedAnswer, rich, dataZa });
   }
 
   async function copyText(text) {
@@ -551,6 +831,19 @@
     if (!status) return;
     status.textContent = message;
     status.style.color = isError ? "#b42318" : "#384250";
+  }
+
+  function routeStatus() {
+    const route = parseRoute(location.href);
+    if (route.kind === "answer") return "回答模式：可提取";
+    if (route.kind === "article") return "专栏文章模式：可提取";
+    if (route.kind === "question") return "请打开具体回答后再提取";
+    return "请打开知乎回答或专栏文章";
+  }
+
+  function reportSummary(report) {
+    const idLabel = report.content_type === "article" ? "article_id" : "answer_id";
+    return `${idLabel}=${report[idLabel] || ""}; author=${report.author || ""}; images=${report.image_count}; text_length=${report.text_length}; warnings=${report.warnings.length}`;
   }
 
   function showModal(result) {
@@ -609,7 +902,7 @@
     document.body.appendChild(overlay);
 
     overlay.querySelector("textarea").value = result.markdown;
-    overlay.querySelector(".z2o-report").textContent = `answer_id=${result.report.answer_id}; author=${result.report.author || ""}; images=${result.report.image_count}; text_length=${result.report.text_length}; warnings=${result.report.warnings.length}`;
+    overlay.querySelector(".z2o-report").textContent = reportSummary(result.report);
     overlay.querySelector("[data-z2o-close]").addEventListener("click", () => overlay.remove());
     overlay.addEventListener("click", (event) => {
       if (event.target === overlay) overlay.remove();
@@ -631,7 +924,7 @@
       <button type="button" data-z2o-action="copy">复制 Markdown</button>
       <button type="button" data-z2o-action="download">下载 .md</button>
       <button type="button" data-z2o-action="preview">预览</button>
-      <div data-z2o-status>就绪</div>
+      <div data-z2o-status>${routeStatus()}</div>
     `;
     const style = document.createElement("style");
     style.textContent = `
@@ -653,13 +946,14 @@
     `;
     panel.appendChild(style);
     document.body.appendChild(panel);
+    setStatus(panel, routeStatus());
 
     panel.addEventListener("click", async (event) => {
       const button = event.target.closest("[data-z2o-action]");
       if (!button) return;
       const action = button.getAttribute("data-z2o-action");
       try {
-        setStatus(panel, "读取回答中...");
+        setStatus(panel, "读取内容中...");
         const result = await extract({ loadImages: true });
         if (action === "copy") {
           const copied = await copyText(result.markdown);
@@ -699,9 +993,37 @@
     },
   };
 
+  function installRouteObserver() {
+    const notify = () => {
+      window.setTimeout(() => {
+        const panel = document.getElementById(APP_ID);
+        if (panel) setStatus(panel, routeStatus());
+        else if (document.body) createPanel();
+      }, 50);
+    };
+
+    for (const method of ["pushState", "replaceState"]) {
+      const original = history[method];
+      history[method] = function (...args) {
+        const result = original.apply(this, args);
+        window.dispatchEvent(new Event("z2o-route-change"));
+        return result;
+      };
+    }
+    window.addEventListener("popstate", notify);
+    window.addEventListener("z2o-route-change", notify);
+
+    if (document.documentElement) {
+      new MutationObserver(() => {
+        if (!document.getElementById(APP_ID) && document.body) createPanel();
+      }).observe(document.documentElement, { childList: true, subtree: true });
+    }
+  }
+
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", createPanel, { once: true });
   } else {
     createPanel();
   }
+  installRouteObserver();
 })();
